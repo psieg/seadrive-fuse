@@ -32,6 +32,7 @@
 #define CHECK_FOLDER_PERMS_INTERVAL 30 /* 30s */
 #define MAX_RESYNC_COUNT 3
 #define CHECK_REPO_LIST_INTERVAL 30     /* 30s */
+#define NET_ERROR_GRACE_PERIOD_SEC 15   /* Suppress transient disconnect spikes (< 15s) */
 
 #define JWT_TOKEN_EXPIRE_TIME 3*24*3600 /* 3 days */
 
@@ -162,6 +163,11 @@ struct _SyncError {
     gint64 timestamp;
 };
 typedef struct _SyncError SyncError;
+
+typedef struct _ServerNetErrorState {
+    gint64 first_error_time;
+    gboolean notified;
+} ServerNetErrorState;
 
 typedef struct DelConfirmationResult {
     gboolean resync;
@@ -637,44 +643,73 @@ send_sync_error_notification (const char *repo_id,
     mq_mgr_push_msg (seaf->mq_mgr, SEADRIVE_NOTIFY_CHAN, msg);
 }
 
+static gboolean
+has_network_error_for_server_locked (SeafSyncManager *mgr, const char *server)
+{
+    GList *ptr;
+    for (ptr = mgr->priv->sync_errors; ptr; ptr = ptr->next) {
+        SyncError *err = ptr->data;
+        if (sync_error_level (err->err_id) == SYNC_ERROR_LEVEL_NETWORK &&
+            g_strcmp0 (err->server, server) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void
 record_sync_error (SeafSyncManager *mgr,
                    const char *server,
                    const char *repo_id, const char *repo_name,
                    const char *path, int err_id)
 {
-    GList *errors = mgr->priv->sync_errors, *ptr;
+    GList *ptr;
     SyncError *err, *new_err;
     gboolean found = FALSE;
     int err_level = sync_error_level (err_id);
-    gboolean skip_notif = FALSE;
+    gboolean notify_net_err = FALSE;
 
     // record sync error to database. 
     seaf_repo_manager_record_sync_error (seaf->repo_mgr, repo_id, repo_name, path, err_id);
 
     pthread_mutex_lock (&mgr->priv->errors_lock);
 
-    if (err_level == SYNC_ERROR_LEVEL_NETWORK && server) {
-        if (g_hash_table_lookup (mgr->priv->server_net_errors, server)) {
-            skip_notif = TRUE;
-        } else {
-            int dummy;
-            g_hash_table_insert (mgr->priv->server_net_errors, g_strdup(server), &dummy);
+    if (err_level == SYNC_ERROR_LEVEL_NETWORK) {
+        const char *server_key = server ? server : "";
+        gint64 now = (gint64)time(NULL);
+        ServerNetErrorState *net_state =
+            g_hash_table_lookup (mgr->priv->server_net_errors, server_key);
+        if (!net_state) {
+            net_state = g_new0 (ServerNetErrorState, 1);
+            net_state->first_error_time = now;
+            net_state->notified = FALSE;
+            g_hash_table_insert (mgr->priv->server_net_errors, g_strdup(server_key), net_state);
+        } else if (!net_state->notified) {
+            if (now < net_state->first_error_time) {
+                net_state->first_error_time = now;
+            }
+            if (now - net_state->first_error_time >= NET_ERROR_GRACE_PERIOD_SEC) {
+                net_state->notified = TRUE;
+                notify_net_err = TRUE;
+            }
         }
     }
 
-    for (ptr = errors; ptr; ptr = ptr->next) {
+    for (ptr = mgr->priv->sync_errors; ptr; ptr = ptr->next) {
         err = ptr->data;
         if (g_strcmp0 (err->server, server) == 0 &&
             g_strcmp0 (err->repo_id, repo_id) == 0 &&
             g_strcmp0 (err->path, path) == 0) {
             found = TRUE;
-            if (err->err_id != err_id) {
-                err->err_id = err_id;
-                if (!skip_notif)
-                    send_sync_error_notification (repo_id, repo_name, path, err_id);
-            }
+            gboolean err_changed = (err->err_id != err_id);
+            err->err_id = err_id;
             err->timestamp = (gint64)time(NULL);
+            if (err_level == SYNC_ERROR_LEVEL_NETWORK) {
+                if (notify_net_err)
+                    send_sync_error_notification (repo_id, repo_name, path, err_id);
+            } else if (err_changed) {
+                send_sync_error_notification (repo_id, repo_name, path, err_id);
+            }
             break;
         }
     }
@@ -689,7 +724,7 @@ record_sync_error (SeafSyncManager *mgr,
         new_err->timestamp = (gint64)time(NULL);
         mgr->priv->sync_errors = g_list_prepend (mgr->priv->sync_errors, new_err);
 
-        if (!skip_notif)
+        if (err_level != SYNC_ERROR_LEVEL_NETWORK || notify_net_err)
             send_sync_error_notification (repo_id, repo_name, path, err_id);
     }
 
@@ -726,8 +761,8 @@ seaf_sync_manager_remove_network_error (SeafSyncManager *mgr, const char *server
         }
     }
 
-    if (server)
-        g_hash_table_remove (mgr->priv->server_net_errors, server);
+    if (!has_network_error_for_server_locked (mgr, server))
+        g_hash_table_remove (mgr->priv->server_net_errors, server ? server : "");
 
     pthread_mutex_unlock (&mgr->priv->errors_lock);
 }
@@ -747,8 +782,10 @@ seaf_sync_manager_remove_sync_error_by_err_id (SeafSyncManager *mgr, const char 
             g_strcmp0 (err->path, path) == 0 &&
             err->err_id == err_id) {
             mgr->priv->sync_errors = g_list_delete_link (mgr->priv->sync_errors, ptr);
-            if (err_level == SYNC_ERROR_LEVEL_NETWORK && err->server != NULL) {
-                g_hash_table_remove (mgr->priv->server_net_errors, err->server);
+            if (err_level == SYNC_ERROR_LEVEL_NETWORK &&
+                !has_network_error_for_server_locked (mgr, err->server)) {
+                g_hash_table_remove (mgr->priv->server_net_errors,
+                                     err->server ? err->server : "");
             }
             g_free (err->server);
             g_free (err->repo_id);
@@ -941,6 +978,7 @@ transition_sync_state (SyncTask *task, int new_state)
     g_return_if_fail (new_state >= 0 && new_state < SYNC_STATE_NUM);
 
     if (task->state != new_state) {
+        int old_state = task->state;
         seaf_message ("Repo '%s' sync state transition from '%s' to '%s'.\n",
                       task->info->repo_info->name,
                       sync_state_str[task->state],
@@ -959,10 +997,8 @@ transition_sync_state (SyncTask *task, int new_state)
             --(task->info->manager->priv->n_running_tasks);
             update_sync_info_error_state (task, new_state);
 
-            if (new_state == SYNC_STATE_DONE) {
-                const char *server = NULL;
-                if (task->repo)
-                    server = task->repo->server;
+            if (new_state == SYNC_STATE_DONE && old_state != SYNC_STATE_COMMIT) {
+                const char *server = task->repo ? task->repo->server : task->server;
                 seaf_sync_manager_remove_network_error (seaf->sync_mgr, server, task->info->repo_info->id);
             }
 
@@ -1014,9 +1050,7 @@ seaf_sync_manager_set_task_error (SyncTask *task, int error)
             sync_error_id = transfer_error_to_error_id (task->tx_error_code);
         else
             sync_error_id = SYNC_ERROR_ID_GENERAL_ERROR;
-        const char *server = NULL;
-        if (task->repo)
-            server = task->repo->server;
+        const char *server = task->repo ? task->repo->server : task->server;
         record_sync_error (seaf->sync_mgr,
                            server,
                            task->info->repo_info->id,
@@ -1101,7 +1135,7 @@ seaf_sync_manager_new (SeafileSession *seaf)
     mgr->priv->lock_file_job_queue = g_async_queue_new ();
 
     mgr->priv->server_net_errors = g_hash_table_new_full (g_str_hash, g_str_equal,
-                                                        g_free, NULL);
+                                                        g_free, g_free);
 
     pthread_mutex_init (&mgr->priv->errors_lock, NULL);
 
@@ -2484,6 +2518,7 @@ check_repo_folder_perms_done (HttpFolderPerms *result, void *user_data)
     SyncInfo *sync_info = task->info;
     check_folder_perms_done (result, user_data);
     if (!result->success) {
+        task->tx_error_code = result->error_code;
         seaf_sync_manager_set_task_error (task, SYNC_ERROR_FETCH);
         return;
     }

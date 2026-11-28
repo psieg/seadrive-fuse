@@ -1671,6 +1671,7 @@ typedef struct {
 
     gboolean success;
     GList *results;
+    int error_code;
 } GetFolderPermsData;
 
 /* Make sure the path starts with '/' but doesn't end with '/'. */
@@ -1915,9 +1916,11 @@ get_folder_perms_thread (void *vdata)
     if (!req_content)
         goto out;
 
+    int curl_error = 0;
     if (http_post (curl, url, NULL, req_content, strlen(req_content),
-                   &status, &rsp_content, &rsp_size, TRUE, HTTP_TIMEOUT_SEC, NULL) < 0) {
+                   &status, &rsp_content, &rsp_size, TRUE, HTTP_TIMEOUT_SEC, &curl_error) < 0) {
         conn->release = TRUE;
+        data->error_code = curl_error_to_http_task_error (curl_error);
         goto out;
     }
 
@@ -1927,6 +1930,7 @@ get_folder_perms_thread (void *vdata)
         data->success = TRUE;
     } else {
         seaf_warning ("Bad response code for GET %s: %d.\n", url, status);
+        data->error_code = http_error_to_http_task_error (status);
     }
 
 out:
@@ -1950,6 +1954,7 @@ get_folder_perms_done (void *vdata)
     memset (&cb_data, 0, sizeof(cb_data));
     cb_data.success = data->success;
     cb_data.results = data->results;
+    cb_data.error_code = data->error_code;
 
     data->callback (&cb_data, data->user_data);
 

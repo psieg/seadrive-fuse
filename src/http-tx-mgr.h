@@ -230,6 +230,7 @@ http_folder_perm_res_free (HttpFolderPermRes *res);
 struct _HttpFolderPerms {
     gboolean success;
     GList *results;             /* List of HttpFolderPermRes */
+    int error_code;
 };
 typedef struct _HttpFolderPerms HttpFolderPerms;
 
